@@ -9486,12 +9486,6 @@
 		(uuid "31416fb0-79d9-48f6-ba15-6eefaecf4a77")
 	)
 	(junction
-		(at 255.27 36.83)
-		(diameter 0)
-		(color 0 0 0 0)
-		(uuid "32949561-6b4d-493c-982d-2b506aa48be7")
-	)
-	(junction
 		(at 63.5 88.9)
 		(diameter 0)
 		(color 0 0 0 0)
@@ -10549,6 +10543,16 @@
 	)
 	(wire
 		(pts
+			(xy 260.35 35.56) (xy 246.38 35.56)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "3630a600-8014-41c3-a011-78e5ee39ec95")
+	)
+	(wire
+		(pts
 			(xy 309.88 55.88) (xy 320.04 55.88)
 		)
 		(stroke
@@ -10716,6 +10720,16 @@
 			(type default)
 		)
 		(uuid "3f1ccfdd-c300-4f28-8ec0-9252cda80e36")
+	)
+	(wire
+		(pts
+			(xy 270.51 36.83) (xy 260.35 36.83)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "3f911ee3-2047-4311-8331-278fe16fd5eb")
 	)
 	(wire
 		(pts
@@ -11059,16 +11073,6 @@
 	)
 	(wire
 		(pts
-			(xy 246.38 36.83) (xy 255.27 36.83)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "5a288b00-88d9-48cd-963c-019edf400ea2")
-	)
-	(wire
-		(pts
 			(xy 163.83 250.19) (xy 171.45 250.19)
 		)
 		(stroke
@@ -11356,16 +11360,6 @@
 			(type default)
 		)
 		(uuid "7051e4fe-be74-474d-b6b4-a3e480ab3be3")
-	)
-	(wire
-		(pts
-			(xy 255.27 36.83) (xy 270.51 36.83)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "70885a61-4be4-41e3-8e97-e7f01fbbc04c")
 	)
 	(wire
 		(pts
@@ -11756,6 +11750,16 @@
 			(type default)
 		)
 		(uuid "84263537-3c8f-4581-9bc7-6b792aff3d94")
+	)
+	(wire
+		(pts
+			(xy 260.35 36.83) (xy 260.35 35.56)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "843fe4e4-71e3-4a99-932f-12dcb62551e6")
 	)
 	(wire
 		(pts
@@ -12269,7 +12273,7 @@
 	)
 	(wire
 		(pts
-			(xy 246.38 26.67) (xy 246.38 36.83)
+			(xy 246.38 26.67) (xy 246.38 35.56)
 		)
 		(stroke
 			(width 0)
@@ -12466,6 +12470,16 @@
 			(type default)
 		)
 		(uuid "b832a448-dbc6-4faf-afeb-d85820afd1fd")
+	)
+	(wire
+		(pts
+			(xy 250.19 250.19) (xy 254 250.19)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "b864057e-2e12-433d-8ea3-83844817ae54")
 	)
 	(wire
 		(pts
@@ -13718,6 +13732,16 @@
 		(uuid "090cfb93-8ff5-44ab-891d-94a4e33dfdfd")
 	)
 	(label "SCL"
+		(at 254 250.19 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "0c613966-7a8a-4c17-9974-2f9dd9cd5ba8")
+	)
+	(label "SCL"
 		(at 114.3 228.6 0)
 		(effects
 			(font
@@ -13866,6 +13890,16 @@
 			(justify left bottom)
 		)
 		(uuid "5d95be04-7880-4b1c-8307-89848bbf2c92")
+	)
+	(label "SDA"
+		(at 250.19 257.81 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "6165768e-658c-4352-abd4-0cfa556e2fd0")
 	)
 	(label "sw_brake"
 		(at 217.17 222.25 0)
@@ -14461,7 +14495,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 267.97 231.14 90)
 			(effects
 				(font
@@ -14679,7 +14713,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 267.97 201.93 90)
 			(effects
 				(font
@@ -15317,7 +15351,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 217.17 63.5 90)
 			(effects
 				(font
@@ -16930,7 +16964,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 199.39 63.5 90)
 			(effects
 				(font
@@ -17638,7 +17672,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 162.56 63.5 90)
 			(effects
 				(font
@@ -17785,7 +17819,7 @@
 				)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 43.18 177.8 0)
 			(effects
 				(font
@@ -19260,7 +19294,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 24.13 191.77 0)
 			(effects
 				(font
@@ -19474,7 +19508,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 266.7 106.68 90)
 			(effects
 				(font
@@ -20855,7 +20889,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 267.97 170.18 90)
 			(effects
 				(font
@@ -21781,7 +21815,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 78.74 194.31 0)
 			(effects
 				(font
@@ -22207,7 +22241,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" "fab:RaspberryPi_PicoW_Combined"
+		(property "Footprint" "fab:RaspberryPi_PicoW_SocketTHT"
 			(at 194.31 276.86 0)
 			(effects
 				(font
@@ -22551,7 +22585,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 266.7 138.43 90)
 			(effects
 				(font
@@ -22981,7 +23015,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "LED_SMD:LED_0201_0603Metric_Pad0.64x0.40mm_HandSolder"
+		(property "Footprint" "LED_SMD:LED_0603_1608Metric_Pad1.05x0.95mm_HandSolder"
 			(at 181.61 63.5 90)
 			(effects
 				(font
