@@ -4,8 +4,6 @@ Raspberry Pi Pico firmware for a bridge controller between a picoControl RS485 a
 
 Used in professional animatronic vehicles for live performance. Replaces an aging ATmega168-based system with full galvanic isolation, dual-core architecture, OLED status display, and a serial CLI for bench testing.
 
-Disclaimer: Needless to say, this project and sources are not fit for any purpose. Don't try this at home. Making golf carts (or other vehicles) remote controlled can be bad for your health (and others) cause injuries, death, void warranties, brake laws etc. So, don't. Don't use in public, don't use this on public roads. 
-
 ---
 
 ## Hardware overview
@@ -46,21 +44,28 @@ The Danaher 83A21102A uses ratiometric potentiometer inputs and dry-contact swit
 | P7 | Brake wiper voltage input | MCP4251 W1 (brake channel) |
 | P9 | Throttle wiper voltage input | MCP4251 W0 (throttle channel) |
 | P12 | Forward switch (pull to GND) | SSR_FORWARD (AQY212GS) |
-| P19 | Pedal switch (pull to GND = throttle pedal pressed) | SSR_DRIVE (AQY212GS) |
+| P19 | Pedal switch (pull to GND = pedal switch closed while driving) | SSR_THROTTLE (AQY212GS, GP17) |
 | P20 | Reverse switch (pull to GND) | SSR_BACK (AQY212GS) |
 
 The electromagnetic parking brake coil is controlled entirely by the Danaher internally via P2. The board does not switch the brake coil directly. The EM brake bypass circuit (SSR_EMBRAKE, AQY232S) is in series with a physical NC emergency stop button, outside the control box.
 
-### MCP4251-503 digipots
+### MCP4251 digipots (throttle + brake)
 
-Dual 5kΩ / 128-step digipots. Driven by bit-bang SPI (not hardware SPI — avoids RP2040 Core 0 lockup risk). Both pots share the same CS line.
+Dual digipot on the shared bit-bang SPI bus (one CS). Total resistance 5 kΩ. Powered from Danaher P3 (+5 V, measured 4.93 V stable, no sag), so **it only exists once the Danaher is awake** — see [start-up sequence](#start-up-sequence).
 
-| Channel | Wiper | Idle position | Active position |
-|---|---|---|---|
-| W0 (pot 0) | Throttle | 117 (TOPVALUE, ~4.65V at P9) | 10 (~0.39V, full throttle) |
-| W1 (pot 1) | Brake | 117 (idle, brake off) | 50 (active regen brake) |
+**Measured on the bench (important, differs from first assumptions):**
 
-TOPVALUE = 117 was empirically determined for this specific cart. Stored as a constant in `config.h`. Both `/SHDN` and `/WP` pins are pulled high to VDD (Danaher P3) — never assert these.
+- The fitted part is marked MCP4251 but **behaves as 8-bit** (wiper 0..256): 127 → 2.45 V, 256 → 4.9 V at a 4.93 V reference. `MCP_BITS 8` in `config.h`.
+- The new board is wired **opposite to the original throttle board** (A = +5 V, B = GND, so V rises with code). The original board had B = +5 V, A = GND (V falls with code). `MCP_OUTPUT_INVERT 1` makes the driver write `N − code`, so every value in the firmware, CLI and logs keeps the **original meaning**.
+- The Danaher wants *low* volts at rest and *high* volts when pressed (Curtis RXV guide): throttle 0.35–0.5 V at rest to ≤ 4.8 V; brake 0.38–0.56 V at rest to 4.5–4.8 V. Wiper below 0.35 V or above 4.8 V is a wiper fault. Wrong polarity was the root cause of the Danaher fault states during bring-up.
+
+| Name | Original sketch (0–127 scale) | Now (0–256 wiper) | Volts at P9/P7 (4.93 V ref) | Meaning |
+|---|---|---|---|---|
+| `TOPVALUE` | 117 | 236 | ≈ 0.39 V | throttle idle, brake released |
+| `BRAKE_ACTIVE_VALUE` | 50 | 101 | ≈ 3.0 V | brake "pressed" (active brake) |
+| `THROTTLE_FULL_VALUE` | 10 | 20 | ≈ 4.55 V | full throttle |
+
+`ORIG_TO_WIPER(c) = (c·256 + 63) / 127` maps original-sketch values onto the chip range, exactly as the original library did with `scale = 127`.
 
 ### EM-243C steering motor driver
 
@@ -92,31 +97,56 @@ Dual RJ45 sockets wired in parallel for daisy-chain. Power selection jumper (JP1
 | GP0 | 1 | UART0 TX → ADM2587E TXD | RS485 transmit |
 | GP1 | 2 | UART0 RX ← ADM2587E RXD | RS485 receive |
 | GP2 | 4 | RS485 DE/~RE | LOW = receive (default) |
-| GP3 | 5 | spare | |
+| GP3 | 5 | PIN_SWITCH_IN | NC emergency / spare switch, INPUT_PULLUP |
 | GP4 | 6 | I2C0 SDA | OLED SSD1306 |
 | GP5 | 7 | I2C0 SCL | OLED SSD1306 |
 | GP6 | 9 | LED green | RS485 link activity |
 | GP7 | 10 | LED yellow | Drive mode active |
 | GP8 | 11 | UART1 RX | CRSF/ELRS option (header only) |
 | GP9 | 12 | UART1 TX | CRSF/ELRS option (header only) |
-| GP10 | 14 | SPI0 SCK (bit-bang) | → ADUM241D ch1 → MCP4251 SCK |
-| GP11 | 15 | SPI0 MOSI (bit-bang) | → ADUM241D ch2 → MCP4251 SDI |
-| GP12 | 16 | SPI0 MISO (bit-bang) | ← ADUM241D ch4 ← MCP4251 SDO |
-| GP13 | 17 | SPI0 CS (bit-bang) | → ADUM241D ch3 → MCP4251 /CS |
+| GP10 | 14 | SCK (bit-bang) | → ADUM241D ch1 → MCP4251 SCK |
+| GP11 | 15 | MOSI (bit-bang) | → ADUM241D ch2 → MCP4251 SDI |
+| GP12 | 16 | MISO (bit-bang) | ← ADUM241D ch4 ← MCP4251 SDO |
+| GP13 | 17 | CS (bit-bang) | → ADUM241D ch3 → MCP4251 /CS |
 | GP14 | 19 | SSR_KEY | Danaher P1 (key on) |
 | GP15 | 20 | SSR_FORWARD | Danaher P12 (forward) |
 | GP16 | 21 | SSR_BACK | Danaher P20 (reverse) |
-| GP17 | 22 | SSR_DRIVE | Danaher P19 (throttle pedal switch) |
+| GP17 | 22 | SSR_THROTTLE | Danaher P19 (throttle pedal switch) |
 | GP18 | 24 | SSR_EMBRAKE | EM brake bypass (AQY232S, 2A) |
 | GP19 | 25 | STEER_PWM | → ADUM241D → EM-243C pin 9 |
 | GP20 | 26 | STEER_DIR | → ADUM241D → EM-243C pin 6/7 |
-| GP21 | 27 | STEER_EN | → ADUM241D → EM-243C enable |
+| GP21 | 27 | STEER_EN | → ADUM241D → EM-243C enable (active LOW, `STEER_EN_ACTIVE_LOW`) |
 | GP22 | 29 | STEER_FAULT | ← ADUM241D ← EM-243C pin 10 |
 | GP26 | 31 | LED red | Fault / timeout |
 | GP27 | 32 | LED blue | Steering active |
-| GP28 | 34 | PWR_DETECT | Optocoupler: LOW = Danaher 5V present |
+| GP28 | 34 | PWR_DETECT | Optocoupler: LOW = Danaher 5V present (also read as ADC for the `v` command) |
 | VSYS | 39 | 5V in | From TRN 3-1211 isolated DC-DC |
 | 3V3 | 36 | 3.3V out | Powers ADM2587E, ADUM241D ×2, OLED |
+
+---
+
+---
+
+## Start-up sequence
+
+![Start-up timing](figures/startup_timing.svg)
+
+Principles (all verified on the cart):
+
+1. **The RS485 link owns the KEY SSR.** First valid packet → BACK off, KEY on, FORWARD on (the original sketch started "in reverse option 1" for the same reason: to be in a defined direction when the Danaher wakes). KEY only opens on a 500 ms RS485 timeout. It never depends on the Danaher 5 V, because that 5 V only exists *after* KEY is closed and the EZGo main power is on (chicken-and-egg found on the bench).
+2. **The 5 V detect only (re)initialises the digipot.** GP28 LOW (P3 present) while the digipot is not initialised → `triggerMcpInit()`. Loss of 5 V only marks the digipot as uninitialised; it never switches anything off.
+3. **Init is non-blocking** (`tickMcpInit`, Core 0):
+
+| State | Time | Action |
+|---|---|---|
+| `MCP_WAIT_SETTLE` | 15 ms (`MCP_SETTLE_MS`) | let P3 / ADUM VCC2 settle |
+| `MCP_WRITE_VERIFY` | ~1 ms | `probe(TOPVALUE, TOPVALUE)`: write the idle value to both wipers, read each back (bit-bang, up to `MCP_MAX_RETRIES` = 3) |
+| `MCP_SET_WIPERS` | 1 tick | set both wipers to idle again, update mirrors |
+| `MCP_WAIT_KEY` | 100 ms (`MCP_KEY_SETTLE_MS`) | settle, **KEY not touched** (original: `delay(100)`) |
+| `MCP_SET_DIRECTION` | 1 tick | `setDirection(1)` only if KEY is on; `v_ezgoPresent = true` |
+| `MCP_FAILED` | retry after 2 s (`START_RETRY_MS`) | RS485 + steering keep running; drive stays disabled |
+
+Detect → first idle write ≈ 18–21 ms. Between P3 appearing and the first write, the MCP sits at its power-up mid-scale (~2.5 V on both channels). The original board had the same window (≥ 100 ms) and the Danaher tolerated it; the Danaher start-up checks (Curtis guide p. 90) run over the first second of key-on: brake clunk, reverse alarm 100 ms, charger inhibit, **throttle switch must be open**, **throttle position sensor must read 0 %**.
 
 ---
 
@@ -131,120 +161,141 @@ FF FF [id] [length] [instruction] [channel] [value] [checksum]
 checksum = ~(id + length + instruction + channel + value) & 0xFF
 ```
 
-| Address | Purpose |
-|---|---|
-| 18 (0x12) | Drive commands |
-| 22 (0x16) | Steering commands |
+Baud 57600, packets at ~20 Hz, timeout 500 ms (`TIMEOUT_MS`).
 
-Baud rate: 57600. Packets arrive at 20Hz. Timeout: 500ms without valid packet → safe state.
+### Command structure
 
-### Drive command mapping (ID 18)
+#### 1. RS485 packets (instruction 0x03 = write, `data[1]` = channel, `data[2]` = value)
 
-| Channel | Value | FWD SSR | BACK SSR | DRIVE SSR | EMBRAKE SSR | Throttle wiper | Brake wiper |
+| ID | Channel | Value | Direction SSR | P19 pedal SSR | EMBRAKE SSR | Throttle wiper | Brake wiper |
 |---|---|---|---|---|---|---|---|
-| 03 | 1–255 | ON | OFF | ON | ON | 117→10 (ramp) | 117 |
-| 01 | 1–255 | OFF | ON | ON | ON | 117→10 (ramp) | 117 |
-| 02 | any | OFF | OFF | OFF | OFF | 117 (ramp to idle) | 117 |
-| other | any | OFF | OFF | OFF | OFF | 117 (ramp to idle) | 50 |
+| 18 | 3 | 1–255 | FORWARD on (`setDirection(1)`) | on | on | idle → full, ramp 1 step/ms | idle (released) |
+| 18 | 1 | 1–255 | REVERSE on (`setDirection(-1)`) | on | on | idle → full, ramp 1 step/ms | idle (released) |
+| 18 | 2 | >0 | both off | off | off | ramp to idle | idle (released) |
+| 18 | other / 0 | any | unchanged | off | off | ramp to idle | `BRAKE_ACTIVE_VALUE` (active brake) |
+| 22 | 3 | 0–255 | – | – | – | – | steering setpoint = map(v, 0..255, −255..255), deadband ±5 |
 
-KEY SSR is always ON after startup. Throttle wiper ramps 1 step/ms (soft start/stop).
+Each drive packet toggles the green LED. Original-sketch naming: channel 3 = "backwards" → `reverseRelay(1)` → FORWARD relay on; the firmware keeps that mapping. The idle state of the sender is the active-brake command. The role of SSR_EMBRAKE (GP18) is currently "mirrors drive"; its original purpose is not fully confirmed.
 
-### Steering command mapping (ID 22)
+#### 2. Core 1 → Core 0 FIFO commands (`rp2040.fifo`, uint32: upper byte = type, lower 24 bits = argument)
 
-| Channel | Value | Result |
+| Code | Command | Argument |
 |---|---|---|
-| 03 | 0–255 | Mapped to −255..+255; deadband ±5; drives EM-243C FW/BW/PWM |
+| 0x01 | `CMD_SET_THROTTLE_WIPER` | wiper 0..256 |
+| 0x02 | `CMD_SET_BRAKE_WIPER` | wiper 0..256 |
+| 0x03 | `CMD_SET_DIRECTION` | 1 fwd, 0xFF rev, 0 neutral |
+| 0x04 | `CMD_SET_BRAKE_MODE` | 0 neutral, 1 drive, 0xFF active brake |
+| 0x05 | `CMD_SET_STEER` | steer value + 512 offset |
+| 0x06 | `CMD_SET_STEER_PWM` | 0–255 |
+| 0x07 | `CMD_SET_STEER_DIR` | 0 / 1 |
+| 0x08 | `CMD_SET_STEER_EN` | 0 / 1 |
+| 0x09 | `CMD_SSR_KEY` | 0 / 1 |
+| 0x0A | `CMD_SSR_EMBRAKE` | 0 / 1 |
+| 0x0B | `CMD_SAFE_STATE` | – |
+| 0x0C | `CMD_INIT_MCP` | – (force digipot init) |
+| 0x0D | `CMD_ADC_GP28` | – (result in `v_gp28_mV`/`v_gp28_done`) |
+| 0x0E | `CMD_MANUAL_HOLD` | 1 hold manual wiper values, 0 release |
+| 0x0F | `CMD_READ_WIPERS` | – (result in `v_rbW0/v_rbW1/v_rb_done`) |
 
-### HPD protection sequence
+#### 3. Core 0 → Core 1 debug words (upper byte 0xDB)
 
-The Danaher performs a High Pedal Disable (HPD) check at startup. Violating this causes a silent latch fault (rapid LED flash on the Danaher). The firmware enforces:
+`DBG_MCP_START 01`, `SPI_OK 02`, `SPI_FAIL 03`, `WIPER0/1_OK/FAIL 04–07`, `MCP_DONE 08`, `MCP_TIMEOUT 09`, `EZGO_DETECTED 10`, `EZGO_LOST 11`, `STATE_ACTIVE 20`, `STATE_FAULT 21`, `STATE_RECOVER 22`, `SETTLE_DONE 30`, `START_SEQ 40` ("RS485 data valid -> KEY SSR + start direction ON"). Printed on Core 1 as `[C0]` lines with ms timestamps.
 
-1. Throttle wiper set to TOPVALUE (idle) **before** key SSR closes
-2. Direction SSR (FWD or BACK) closes **before** DRIVE or EMBRAKE SSR
-3. DRIVE and EMBRAKE SSRs will **not** close unless a direction SSR is already active
+#### 4. USB CLI (115200 baud, Core 1)
 
-### Timeout / fault behaviour
+| Cmd | Description |
+|---|---|
+| `?` | help |
+| `s` | full status dump |
+| `v` | GP28 analog mV (bar graph + raw) and MCP init state (0..8) |
+| `t <0-256>` | set throttle wiper (sets manual hold) |
+| `b <0-256>` | set brake wiper (sets manual hold) |
+| `w` | read both wipers back from the chip (logical values) |
+| `m <0\|1>` | manual hold off/on (stops ramp/brake writes overwriting `t`/`b`) |
+| `g [ms]` | periodic log line, `g` alone toggles; format below |
+| `f` / `r` / `n` | forward / reverse / neutral |
+| `d` | active brake |
+| `k <0\|1>` | KEY SSR |
+| `e <0\|1>` | EMBRAKE SSR |
+| `p <0-255>` / `l <0\|1>` / `x` | steer PWM / direction / stop |
+| `L` / `T` | LED blink / full self-test sweep (releases hold afterwards) |
+| `M` | RS485 raw monitor (stub, not implemented) |
+| `R` | force safe state |
 
-On 500ms RS485 timeout: throttle ramps to idle, brake wiper → 50, all drive SSRs open, fault LED on. Recovery is automatic when link is re-established and PWM has ramped to zero.
+Log line: `[LOG ms] link to GP28 5V init | KEY FWD REV THR EMB | TH BR pwm mode hold`.
+
+### Drive state machine
+
+`v_state`: 0 idle (waiting for first packet) → 1 active → 2 fault/timeout. On timeout the setpoint is forced to 0 and `safeStateCore0()` runs once the PWM has ramped to 0. Recovery is automatic when the link returns and PWM is 0.
 
 ### SSR polarity
 
-SSRs are **active HIGH** (opposite of the original ATmega relay board which was active LOW via optocoupler). `HIGH` on GPIO = SSR conducts = Danaher input pulled to GND_EZGO.
+SSRs are **active HIGH** (original relay board was active LOW). All SSR pins are driven LOW before `pinMode(OUTPUT)` at boot.
 
-### EZGo power detection and MCP init
+### Bit-bang SPI only
 
-GP28 reads an optocoupler output. When Danaher P3 (+5V) is present, the optocoupler conducts and GP28 reads LOW. The MCP4251 init sequence is non-blocking:
-
-1. **WAIT_SETTLE** (100ms) — allow ADUM241D VCC2 to stabilise
-2. **WRITE_VERIFY** — bit-bang probe: write 64 to both wipers, read back, verify match
-3. **SET_WIPERS** — set both wipers to TOPVALUE
-4. **WAIT_KEY** (80ms) — settle before asserting KEY SSR
-5. **SET_DIRECTION** — assert FWD SSR, set `v_ezgoPresent = true`
-
-On failure: up to 3 retries with 100ms settle between each. On max retries: `MCP_FAILED` state, system continues running for RS485 and steering.
-
-**All SPI is bit-bang** — hardware SPI (`SPI.begin()` / `SPI.transfer()`) has been found to block Core 0 indefinitely when the ADUM241D VCC2 is not stable. Bit-bang at ~50kHz is used throughout and is reliable.
+Hardware SPI blocks Core 0 indefinitely when the ADUM241D VCC2 is unpowered. Bit-bang at ~50 kHz (`BB_HALF_US` = 10) is used throughout; a write takes ≈ 0.3 ms, a stuck MISO only produces a failed probe.
 
 ---
 
 ## Dual-core architecture
 
+![Core mapping](figures/core_mapping.svg)
+
 | Core | Responsibilities | Must not |
 |---|---|---|
-| Core 0 | RS485 poll, MCP4251 SPI, SSR outputs, steering PWM, state machine, safety watchdog | Call Serial, Wire (I2C), delay() |
-| Core 1 | CLI (USB serial), OLED updates, LED blink animations, self-test | Touch SPI or SSR pins directly |
+| Core 0 | RS485 poll, MCP4251 SPI, SSR outputs, steering PWM, state machine, safety timeout, GP28 ADC | Serial, Wire (I²C), delay(), blocking waits |
+| Core 1 | CLI (USB), OLED, LEDs, logging, self-test | touch SPI or SSR pins directly |
 
-Inter-core communication:
-- **Core 1 → Core 0**: commands via `rp2040.fifo.push()` (packed uint32, upper byte = command type)
-- **Core 0 → Core 1**: debug messages via `rp2040.fifo.push()` from Core 0 (upper byte `0xDB`)
-- **Status**: `volatile` shared variables (single-word writes, atomic on RP2040)
+Core 0 signals readiness with `0xFFFFFFFF`; Core 1 blocks on it before starting Serial and OLED.
 
-Core 0 signals readiness to Core 1 by pushing `0xFFFFFFFF` to the FIFO. Core 1 blocks on this before starting Serial and OLED.
+## Software structure
 
----
-
-## File structure
+![Software structure](figures/software_structure.svg)
 
 ```
 ezgoBridge/
-├── platformio.ini          board = rpico, earlephilhower core
+├── platformio.ini          env pico, board rpico, earlephilhower core
 ├── README.md               this file
-├── CONTEXT.md              design decisions, discussion history, handoff notes
+├── CONTEXT.md              findings, history and handover notes
+├── figures/
+│   ├── startup_timing.svg
+│   ├── core_mapping.svg
+│   └── software_structure.svg
 ├── src/
-│   └── main.cpp            all firmware — Core 0 + Core 1 + CLI + state machine
+│   └── main.cpp            Core 0 + Core 1 + CLI + state machines
 └── include/
-    ├── config.h            all pin definitions and tuning constants
-    ├── mcp4251.h           bit-bang MCP4251 driver (no hardware SPI)
-    ├── dynamixel.h         RS485 Dynamixel packet parser (UART0 = Serial1)
-    └── display.h           SSD1306 128×32 OLED wrapper
+    ├── config.h            pins, MCP polarity/resolution, tuned values, timeouts
+    ├── mcp4251.h           bit-bang MCP4251 driver (logical <-> physical mapping)
+    ├── dynamixel.h         RS485 Dynamixel packet parser (Serial1)
+    └── display.h           SSD1306 128×32 wrapper
 ```
 
 ---
 
-## CLI commands
+## Safety and critical-path analysis (failures)
 
-Connect via USB serial at 115200 baud. Available from first boot regardless of EZGo power state.
+**Critical path (RS485 byte → motion):** UART0 byte → `DynamixelPoll` (1 ms tick) → `onDynamixelPacket` → `setDirection`/`setBrakeMode` (SSR) → ramp (1 ms/step) → `setThrottleWiper` → bit-bang SPI (~0.3 ms) → MCP → Danaher P9. Nothing on this path blocks (no Serial, I²C, delay); all UI work is on Core 1.
 
-| Command | Description |
-|---|---|
-| `?` | Help |
-| `s` | Full status dump |
-| `v` | GP28 voltage detect status + MCP init state |
-| `t <0-127>` | Set throttle wiper directly |
-| `b <0-127>` | Set brake wiper directly |
-| `f` | Assert forward SSR |
-| `r` | Assert reverse SSR |
-| `n` | Neutral (both direction SSRs off, brake idle) |
-| `d` | Active brake (brake wiper → 50) |
-| `k <0\|1>` | Key SSR off/on |
-| `e <0\|1>` | EM brake SSR off/on |
-| `p <0-255>` | Steer PWM value |
-| `l <0\|1>` | Steer direction (0=rev, 1=fwd) |
-| `x` | Steer stop |
-| `L` | Blink all LEDs (self-test) |
-| `T` | Run full self-test sequence |
-| `M` | RS485 raw monitor mode (any key to exit) |
-| `R` | Force safe state |
+**Stop path:** 500 ms without a valid packet → throttle setpoint 0 → ramp to 0 (≤ 256 ms) → `safeStateCore0()`: wipers idle/active brake, direction + pedal + EMBRAKE off, steering 0, **KEY off**. Worst case from last packet to KEY off ≈ 0.75 s.
+
+| # | Failure | Detection | Software response | Residual risk / note |
+|---|---|---|---|---|
+| 1 | RS485 link lost (cable, picoControl down) | `rs485.isTimedOut()` (500 ms) | ramp down, safe state, KEY off, red LED, state 2; auto recovery when data returns and PWM = 0 | Up to ~0.75 s of last command; steering also ramped to 0 |
+| 2 | Corrupt / foreign packets | checksum + ID filter in `DynamixelReader` | ignored; timeout continues to run | – |
+| 3 | EZGo main power off, our logic on | GP28 stays HIGH | KEY still closes on valid data; digipot never initialised, `v_ezgoPresent` false → drive commands do not write wipers or close drive SSRs | Safe: no drive without a verified digipot |
+| 4 | Danaher 5V appears later / returns after loss | GP28 LOW & digipot not initialised | `triggerMcpInit()` (does not touch KEY) | MCP sits at mid-scale ≈ 20 ms before first write (hardware window) |
+| 5 | 5V lost while running | GP28 HIGH | digipot marked uninitialised, nothing switched off; mid-init → abort to IDLE | Drive disabled until re-init |
+| 6 | Digipot probe fails (bad SPI, ADUM VCC2) | readback mismatch | 3 retries, then `MCP_FAILED`; retry every 2 s; RS485 + steering continue | Cart stays undriveable; check `v`, `w` |
+| 7 | Wrong wiper polarity / range | Danaher fault LED (not detectable by firmware) | config: `MCP_OUTPUT_INVERT`, `MCP_BITS` | Re-verify after any hardware change (see CONTEXT.md) |
+| 8 | Danaher HPD / sequencing fault (pedal switch closed at power-up) | not detectable by firmware | P19 SSR stays open at init and in neutral/brake; closed only in drive mode, which needs `v_ezgoPresent` and a direction SSR | Recovers when switch open ≥ 250 ms (Curtis guide) |
+| 9 | Throttle zero-check fault (TPS > 9 % with switch open) | not detectable | wipers written to idle in probe and set step | Wrong `TOPVALUE` shows up here |
+| 10 | Steering driver FAULT (GP22 low) | `v_steerFault` (GP22) | **reported only** (red LED, status); steering output is not cut | Open item: decide whether to zero steering on fault |
+| 11 | ADUM241D VCC2 lost (EM-243C side) | – | outputs default HIGH (CS deselected = safe; FW/BW/PWM all high, check EM-243C behaviour) | Unverified on real motor |
+| 12 | Core 0 firmware hang / crash | **none (no hardware watchdog)** | – | Open item: enable RP2040 watchdog fed only by Core 0 loop; SSR outputs stay in last state |
+| 13 | Pico reset / brown-out | boot | SSR pins LOW before OUTPUT → all open → Danaher off | Safe by default |
+| 14 | Manual CLI hold left on | `hold` in log line | `safeStateCore0()` clears hold; self-test releases it | Bench use only |
+| 15 | Broken brake-resistor connector | not monitored | – | Open item: continuity check on Danaher P21 |
 
 ---
 
@@ -253,7 +304,7 @@ Connect via USB serial at 115200 baud. Available from first boot regardless of E
 | LED | Colour | Meaning |
 |---|---|---|
 | GP6 | Green | Toggles on every received drive packet (ID 18). Off on timeout |
-| GP7 | Yellow | Drive mode active (DRIVE SSR closed) |
+| GP7 | Yellow | Drive mode active (P19 pedal SSR closed) |
 | GP26 | Red | Fault / RS485 timeout / steer fault |
 | GP27 | Blue | Steering motor active |
 | GP25 | — | Pico onboard LED (heartbeat / not currently used) |
@@ -278,19 +329,39 @@ Line 4: Throttle and brake wiper positions (or `NO EZGO PWR` if Danaher not powe
 
 ---
 
-## Tuning constants (config.h)
+## OLED display layout (128×32)
+
+```
+485:OK EZ:OK
+DRIVE  FW
+PWM:128 ST:0
+TH:236 BR:236
+```
+
+Line 1: RS485 link + EZGo 5 V presence + timeout flag. Line 2: drive mode + direction SSRs. Line 3: PWM ramp + steering. Line 4: throttle / brake wiper (logical, 0..256) or `NO EZGO PWR`.
+
+---
+
+## Tuning constants (`config.h` / `main.cpp`)
 
 | Constant | Default | Description |
 |---|---|---|
-| `TOPVALUE` | 117 | Throttle/brake wiper idle position — empirically tuned for this cart |
-| `BRAKE_ACTIVE_VALUE` | 50 | Brake wiper position for active regen braking |
-| `TIMEOUT_MS` | 500 | RS485 link timeout in milliseconds |
-| `STEER_DEADBAND` | 5 | ±counts deadband on steering value |
-| `STEER_PWM_FREQ` | 20000 | EM-243C PWM frequency (Hz) |
-| `MCP_SETTLE_MS` | 100 | Wait after EZGo power detected before SPI probe |
-| `MCP_KEY_SETTLE_MS` | 80 | Wait after SPI ready before asserting KEY SSR |
-| `MCP_MAX_RETRIES` | 3 | Max SPI probe retries before MCP_FAILED |
-| `BB_HALF_US` | 10 | Bit-bang SPI half-period (µs) → ~50kHz |
+| `MCP_BITS` | 8 | digipot resolution (8 → wiper 0..256; measured) |
+| `MCP_OUTPUT_INVERT` | 1 | A=+5V/B=GND wiring; keeps original value meaning |
+| `TOPVALUE` | 236 (orig 117) | idle, ≈ 0.39 V |
+| `BRAKE_ACTIVE_VALUE` | 101 (orig 50) | active brake, ≈ 3.0 V |
+| `THROTTLE_FULL_VALUE` | 20 (orig 10) | full throttle, ≈ 4.55 V |
+| `TIMEOUT_MS` | 500 | RS485 timeout |
+| `LOOP_INTERVAL_MS` | 1 | Core 0 tick |
+| `STEER_DEADBAND` | 5 | steering deadband |
+| `STEER_PWM_FREQ` | 20000 | EM-243C PWM (Hz) |
+| `STEER_EN_ACTIVE_LOW` | 1 | GP21 LOW enables EM-243C |
+| `THROTTLE_SW_INVERT` | 0 | test option only; inverted P19 did not help |
+| `MCP_SETTLE_MS` | 15 | wait after 5 V detected |
+| `MCP_KEY_SETTLE_MS` | 100 | wait after wipers set |
+| `MCP_MAX_RETRIES` | 3 | probe retries |
+| `START_RETRY_MS` | 2000 | retry after failed init |
+| `BB_HALF_US` | 10 | bit-bang half period (µs) |
 
 ---
 
@@ -302,14 +373,13 @@ lib_deps =
     adafruit/Adafruit GFX Library @ ^1.11.9
 ```
 
-No external library for MCP4251 — driven directly via bit-bang SPI in `mcp4251.h`.
-
 ---
 
-## Known issues and notes
+## Status and known issues
 
-- **Hardware SPI blocks Core 0**: `SPI.begin()` and `SPI.transfer()` hang indefinitely when the ADUM241D VCC2 is not powered. All MCP4251 communication uses bit-bang SPI only.
-- **TOPVALUE must be set before Danaher powers up**: violating the HPD sequence causes a silent latch fault. The MCP init state machine enforces this.
-- **SSR polarity is inverted** from the original ATmega relay board: `HIGH` = SSR on (original was `LOW` = relay on).
-- **Brake resistor integrity**: the Danaher brake resistor (~10–15Ω ceramic wirewound) must be intact. A broken connector caused extended debugging in a previous system. Monitor P21 continuity at startup if unexplained throttle faults occur.
-- **CRSF/ELRS input** (GP8/GP9) is provisioned as a header but not implemented in firmware. Could replace or supplement RS485 for direct radio control.
+- **System tested and fully working on the cart** (Nov 2026) with the configuration above.
+- Danaher LED flash codes (slow vs rapid) are not documented in the Curtis guide; the mapping to HPD / throttle-zero faults is an unconfirmed reading.
+- SSR_EMBRAKE (GP18): currently mirrors drive; original role not confirmed.
+- No hardware watchdog (analysis row 12).
+- Not implemented: runtime-adjustable `TOPVALUE`, brake-resistor continuity check, CRSF/ELRS input (GP8/GP9), WiFi panel, RS485 monitor (`M` is a stub).
+- See `CONTEXT.md` for history, lessons and rejected ideas.

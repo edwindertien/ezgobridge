@@ -1,8 +1,100 @@
-# ezgoBridge — Design Context and Handoff
+# ezgoBridge — Design Context, Findings and Handover
 
 This document records the design decisions, reasoning, and lessons learned during the development of the ezgoBridge system. It is intended to accompany the source files and README to give a future developer (or a returning developer) full context on *why* things are done the way they are.
 
+
+**Status (26 Nov 2026): tested and fully working on the cart.** Part A below = findings and history of the bring-up (newest knowledge, read this first). Part B = original design context (still valid except where marked superseded). The README holds the current specification, figures and failure analysis.
+
 ---
+
+# Part A — Bring-up findings and history
+
+## A1. Final working configuration (the "golden" settings)
+
+| Item | Value | Why |
+|---|---|---|
+| Digipot | behaves as 8-bit, wiper 0..256 (`MCP_BITS 8`) | measured: 127 → 2.45 V, 256 → 4.9 V at 4.93 V ref |
+| Polarity | `MCP_OUTPUT_INVERT 1` | new board has A=+5V/B=GND, original had B=+5V/A=GND |
+| Idle (`TOPVALUE`) | 236 → ≈ 0.39 V on throttle and brake | = original 117 on 0–127 scale |
+| Active brake | 101 → ≈ 3.0 V | = original 50 |
+| Full throttle | 20 → ≈ 4.55 V | = original 10 |
+| Key | owned by RS485 link, off after 500 ms timeout | see A2 |
+| Digipot init | triggered by GP28 (5 V present), 15 ms settle, probe writes idle to both wipers | see A3 |
+| SSRs | active HIGH; `THROTTLE_SW_INVERT 0` | inverted P19 test failed |
+| Steering enable | `STEER_EN_ACTIVE_LOW 1` | requested during bring-up |
+
+## A2. Power order discovery (chicken and egg)
+
+The Danaher 5 V (P3) only exists after **KEY SSR closed AND the EZGo main power on**. The digipot (VDD) and the ADUM241D VCC2 are powered from P3, so the digipot cannot be touched before the Danaher is awake. Earlier firmware tried "init digipot, then key" and "key first, wait 1 s for 5 V, else give up/open key": both failed (key was opened when main power was off, or `allSSROff()` in the init path killed the 5 V). Final rule (user's wording): *valid data → turn on KEY SSR; 5 V back and not initialised → initialise digipot; never turn the cart off because of 5 V loss, only on prolonged missing messages.*
+
+## A3. Wiper polarity — root cause of the Danaher fault state
+
+Symptoms: Danaher in fault immediately after start; throttle read 2.18 V, brake 0.96 V (code 117/50 on the chip read as 8-bit); later idle read 4.4 V and brake 4.9 V (> 4.8 V limit).
+Analysis steps:
+1. Original `throttleboard.sch`: P?B = +5V, P?A = GND, W = output → V = Vref·(1 − code/N). New board is the reverse.
+2. Curtis RXV troubleshooting guide: throttle ≥ 0.35 V (≈ 0.4–0.5 V) at rest, ≤ 4.8 V full; brake 0.38–0.56 V at rest, 4.5–4.8 V pressed; wiper < 0.35 V or > 4.8 V → wiper fault. Hence rest = low volts.
+3. Chip is 8-bit (my first assumption of 7 bits, from the part marking, was wrong; and my "MCP4251-503 = 5 kΩ" was wrong, -503 is 50 kΩ; the user's 5 kΩ measurement stands).
+4. Fix: `MCP_BITS 8`, `MCP_OUTPUT_INVERT 1`, `ORIG_TO_WIPER()` mapping so all tuned values stay in original meaning.
+
+## A4. Start-up checks of the Danaher (Curtis guide p. 90)
+
+During the first second of key-on: EM brake check (clunk), reverse alarm 100 ms, charger inhibit, throttle switch must be open, throttle position sensor must read 0 %.
+- HPD / sequencing fault: pedal switch high at power-up; recovers when switch open 250 ms.
+- Throttle zero check: switch open but TPS > 9 % (or switch closed and < 0 %).
+- Throttle/brake wiper fault: wiper < 0.35 V or > 4.8 V.
+The guide gives no LED flash patterns (Danaher manual 611103 page was blocked by anti-bot protection, not circumvented). Observed: with P19 closed at start-up → normal start-up sounds then slow flash; P19 open (mid position) → rapid flash. The mapping slow ↔ one fault, rapid ↔ another is **unconfirmed**.
+Original sketch start-up: key relay + direction relay together, `delay(100)`, wipers to TOPVALUE, `delay(100)`; the pot sat at power-up mid-scale (~2.5 V) for ≥ 100 ms and the Danaher tolerated it. We keep a 15 ms window (settle) — `MCP_SETTLE_MS` can be raised if a cart ever objects.
+
+## A5. Original sketch facts worth keeping
+
+- Relay board active LOW; `reverseRelay(1)` (channel 3, "backwards") switches the FORWARD relay on; `setDirection(1)` keeps this mapping.
+- Channels: 3 → reverseRelay(1)+drive; 1 → reverseRelay(-1)+drive; 2 → neutral (release brake wiper); other → active brake (brake wiper 50).
+- Library scale 127: value 117 → ≈ 236, 50 → ≈ 101, 10 → ≈ 20 on the 8-bit chip.
+- Sender's idle state = active brake command.
+- Original loop 500 Hz, ramp 1 step/loop, restart only when PWM zero.
+
+## A6. Debug tooling added during bring-up (use it again)
+
+`v` shows GP28 analog mV (the optocoupler LED can't be probed directly) and init state; `w` reads the wipers back from the chip; `t`/`b` with `m 1` manual hold; `g [ms]` periodic log (`link 5V init | KEY FWD REV THR EMB | TH BR pwm mode hold`); `[C0]` events with ms timestamps. Bench method that found the 8-bit issue: send 127 and 256 with the load cable to the Danaher disconnected and measure the wiper pin.
+
+## A7. Chronology of bugs and fixes
+
+| # | Problem | Fix |
+|---|---|---|
+| 1 | Steering enable polarity | `STEER_EN_ACTIVE_LOW` |
+| 2 | 5 V never detected with key off | power-order analysis (A2) |
+| 3 | `v` said "no voltage" while meter showed 5 V | `v` now shows analog GP28 mV |
+| 4 | Detection kicked the key out again | key no longer depends on GP28 |
+| 5 | Init FAILED state never re-armed | 2 s retry, abort handling |
+| 6 | Manual `t`/`b` overwritten by ramp loop | manual hold, write-on-change |
+| 7 | Self-test left hold on | release after sweep |
+| 8 | Voltage range 0..2.4 V only | 8-bit discovery |
+| 9 | Fault state: wrong polarity | A3 |
+| 10 | P19 inversion test | no effect, reverted |
+| 11 | Edit failed (file not read first) | process only |
+
+## A8. Open items / backlog
+
+1. Watchdog (RP2040) fed by Core 0 loop only — none today.
+2. Decide steering behaviour on EM-243C FAULT (currently reported only).
+3. SSR_EMBRAKE (GP18) role: mirrors drive; confirm intended function.
+4. Danaher LED code meanings (manual 611103) — obtain manually.
+5. Runtime-adjustable `TOPVALUE` (flash) and optionally an on-bench "learn idle" command.
+6. Brake-resistor (Danaher P21) continuity check.
+7. RS485 monitor (`M` stub), CRSF/ELRS input, WiFi panel, temperature monitoring.
+8. Shorter power-up mid-scale window: only possible in hardware (e.g. hold SHDN/WP, or pull wipers to idle with resistors); firmware settle is already 15 ms.
+9. Verify ADUM241D fail-high behaviour on the EM-243C with both FW/BW high.
+
+## A9. Handover checklist (new cart / new board)
+
+1. Measure wiper volts with load disconnected: code 128 ≈ half of P3. If not ≈ 2.45 V → `MCP_BITS`; if idle (236) gives ≈ 4.5 V → toggle `MCP_OUTPUT_INVERT`.
+2. Idle should read 0.35–0.56 V; full throttle ≤ 4.8 V.
+3. Start with the cart's pedal switch open; watch `g` log for `link=1 5V=1 init=DONE`.
+4. If the Danaher flashes after start-up: check TOPVALUE, P19 state, brake resistor.
+
+---
+
+# Part B — Original design context
 
 ## System origin
 
@@ -25,11 +117,11 @@ The cart uses a **Danaher 83A21102A** motor controller (documented in EZ-GO serv
 
 **HPD (High Pedal Disable):** The Danaher checks at startup that the throttle potentiometer is at idle resistance before allowing drive. If the throttle wiper is not at idle when the key is first applied, the controller latches a fault and shows a rapid LED flash. This fault is silent (no serial output) and can only be cleared by cycling power with the throttle at idle.
 
-The firmware enforces this strictly: throttle wiper is set to TOPVALUE before the KEY SSR closes, and the KEY SSR closes before any direction SSR.
+(Superseded: the digipot is powered from the Danaher 5 V, so it cannot be set before KEY closes. See Part A2.)
 
-**TOPVALUE = 117:** This is the wiper position that produces approximately 4.65V at Danaher P9 (throttle input), which the controller accepts as "throttle at idle." It was empirically determined on the specific cart. It is stored as a constant and should be adjustable via CLI if a cart replacement requires retuning.
+**TOPVALUE:** 117 on the original sketch's 0–127 scale (= 236 on the 0–256 wiper range now). With the polarity of the original board that is ≈ 0.4 V at P9, the Danaher's "throttle at rest" (see Part B; an earlier version of this file wrongly said ≈ 4.65 V). Stored as a constant; it should become adjustable via CLI.
 
-**Potentiometer architecture:** The Danaher supplies its own +5V reference (P3) and GND (P4) for the potentiometers. The MCP4251 wiper pins connect between P3 and P4, and the wiper voltage is read at P9 (throttle) and P7 (brake). The controller also monitors the total pot resistance (expects ~5kΩ end-to-end) — using the MCP4251-503 (5kΩ variant) is not a coincidence.
+**Potentiometer architecture:** The Danaher supplies its own +5V reference (P3) and GND (P4) for the potentiometers. The MCP4251 wiper pins connect between P3 and P4, and the wiper voltage is read at P9 (throttle) and P7 (brake). The controller also monitors the total pot resistance (expects ~5kΩ end-to-end) — total pot resistance is 5 kΩ (note: -502 = 5 kΩ, -503 = 50 kΩ; the measured behaviour is consistent with 5 kΩ).
 
 **Switch inputs (P1, P12, P19, P20):** These are all pull-to-chassis-GND inputs. The Danaher supplies an internal pull-up and reads the switch as closed when the input is pulled low. The original mechanical relays are replaced by AQY212GS PhotoMOS SSRs. SSR output is bidirectional so polarity of the output pins does not matter.
 
@@ -60,7 +152,7 @@ During development, `SPI.begin()` followed by `SPI.transfer()` on the RP2040 was
 
 The fix was to use bit-bang SPI throughout. At 50kHz (BB_HALF_US = 10µs) a 2-byte MCP4251 transfer takes ~320µs, well within the 1ms Core 0 tick budget. The bit-bang is completely immune to MISO line state — if the line is stuck, we read garbage, the probe fails gracefully, and we retry.
 
-The MCP4251 init sequence is a non-blocking state machine with a 100ms settle period after EZGo power is detected (to allow ADUM241D VCC2 to stabilise), followed by a write-verify probe, followed by a 80ms settle before asserting the KEY SSR.
+The MCP4251 init is a non-blocking state machine (settle 15 ms, probe, set, 100 ms wait; see README).
 
 ### ADUM241D vs ISO7741
 

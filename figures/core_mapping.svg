@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 600" font-family="Helvetica,Arial,sans-serif" font-size="12">
+<rect width="980" height="600" fill="#fff"/>
+<text x="20" y="26" font-size="17" font-weight="bold">RP2040 core mapping</text>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8z" fill="#444"/></marker></defs>
+<rect x="20" y="45" width="400" height="500" rx="8" fill="#e8f1fb" stroke="#1565c0" stroke-width="2"/>
+<text x="220" y="70" text-anchor="middle" font-size="15" font-weight="bold" fill="#0d47a1">CORE 0 - vehicle control (hard real-time)</text>
+<rect x="560" y="45" width="400" height="500" rx="8" fill="#fdf1e3" stroke="#ef6c00" stroke-width="2"/>
+<text x="760" y="70" text-anchor="middle" font-size="15" font-weight="bold" fill="#bf360c">CORE 1 - user interface (best effort)</text>
+<g fill="#fff" stroke="#1565c0">
+<rect x="40" y="85" width="360" height="44" rx="4"/><rect x="40" y="139" width="360" height="44" rx="4"/>
+<rect x="40" y="193" width="360" height="44" rx="4"/><rect x="40" y="247" width="360" height="44" rx="4"/>
+<rect x="40" y="301" width="360" height="44" rx="4"/><rect x="40" y="355" width="360" height="44" rx="4"/>
+<rect x="40" y="409" width="360" height="44" rx="4"/>
+</g>
+<g fill="#fff" stroke="#ef6c00">
+<rect x="580" y="85" width="360" height="44" rx="4"/><rect x="580" y="139" width="360" height="44" rx="4"/>
+<rect x="580" y="193" width="360" height="44" rx="4"/><rect x="580" y="247" width="360" height="44" rx="4"/>
+</g>
+<g font-size="11.5" fill="#222">
+<text x="50" y="104">1 ms tick: DynamixelPoll() on UART0 (Serial1, 57600)</text><text x="50" y="120" fill="#555">ID 18 drive / ID 22 steer packet decode</text>
+<text x="50" y="158">Link supervisor: valid data -> KEY SSR + FORWARD on</text><text x="50" y="174" fill="#555">500 ms timeout -> safeStateCore0() (KEY off)</text>
+<text x="50" y="212">MCP init FSM (non-blocking, GP28 triggered)</text><text x="50" y="228" fill="#555">bit-bang SPI to ADUM241D -> MCP4251</text>
+<text x="50" y="266">Throttle ramp 1 step/ms, steering ramp</text><text x="50" y="282" fill="#555">write-on-change; skipped on manual hold</text>
+<text x="50" y="320">SSR outputs GP14-18, steer PWM/DIR/EN GP19-21</text><text x="50" y="336" fill="#555">state machine 0 idle / 1 active / 2 fault</text>
+<text x="50" y="374">GP28 analog read (ADC2) + steer FAULT GP22</text><text x="50" y="390" fill="#555">publishes v_gp28_mV, v_steerFault</text>
+<text x="50" y="428">Executes FIFO commands from Core 1</text><text x="50" y="444" fill="#555">0x01-0x0F; replies with debug 0xDB.. words</text>
+<text x="590" y="104">USB-CDC CLI (115200): ? s t b f r n d k e p l x v w m g R</text><text x="590" y="120" fill="#555">parse -> rp2040.fifo.push(cmd&lt;&lt;24 | arg)</text>
+<text x="590" y="158">Drains debug FIFO -> prints [C0] lines with ms stamps</text><text x="590" y="174" fill="#555">periodic log line (g [ms])</text>
+<text x="590" y="212">OLED SSD1306 128x32 via I2C0 (GP4/GP5)</text><text x="590" y="228" fill="#555">reads volatile v_* mirrors only</text>
+<text x="590" y="266">LEDs GP6/7/26/27, self-test sweep (T), L blink</text><text x="590" y="282" fill="#555">never touches SPI or SSR pins</text>
+</g>
+<text x="220" y="478" text-anchor="middle" fill="#b71c1c" font-weight="bold">MUST NOT: Serial, Wire/I2C, delay(), blocking waits</text>
+<text x="220" y="496" text-anchor="middle" fill="#555">(1 ms budget; bit-bang SPI = ~0.3 ms per write)</text>
+<text x="760" y="478" text-anchor="middle" fill="#555">MAY block/print; waits for Core 0 ready word 0xFFFFFFFF</text>
+<text x="760" y="496" text-anchor="middle" fill="#555">before starting Serial + OLED</text>
+<g stroke="#444" stroke-width="2" fill="none" marker-end="url(#a)">
+<line x1="580" y1="440" x2="422" y2="440"/>
+</g>
+<g stroke="#444" stroke-width="2" fill="none" marker-end="url(#a)">
+<line x1="422" y1="395" x2="580" y2="395"/>
+<line x1="422" y1="270" x2="580" y2="270"/>
+</g>
+<g font-size="11" fill="#222" text-anchor="middle">
+<text x="490" y="432" font-weight="bold">FIFO cmd</text><text x="490" y="456">Core1 -> Core0</text>
+<text x="490" y="386" font-weight="bold">FIFO dbg 0xDB</text><text x="490" y="410">Core0 -> Core1</text>
+<text x="490" y="262" font-weight="bold">volatile v_*</text><text x="490" y="286">status mirrors</text>
+</g>
+<rect x="20" y="556" width="940" height="38" fill="#fafafa" stroke="#ccc"/>
+<text x="30" y="572" font-size="11" fill="#222">Shared volatiles (single-word, atomic on RP2040): v_rs485Link v_ezgoPresent v_steerFault v_timedOut v_driveMode v_throttleWiper v_brakeWiper</text>
+<text x="30" y="587" font-size="11" fill="#222">v_steerValue v_pwmValue v_state v_gp28_mV v_gp28_done v_manualHold v_rbW0 v_rbW1 v_rb_done. Core 1 never writes outputs directly: every action goes through the FIFO.</text>
+</svg>

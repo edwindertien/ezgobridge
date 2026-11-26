@@ -13,6 +13,7 @@
 // =============================================================
 
 #include <Arduino.h>
+#include "hardware/adc.h"
 #include "config.h"
 #include "mcp4251.h"
 #include "dynamixel.h"
@@ -34,6 +35,9 @@
 #define CMD_SSR_EMBRAKE         0x0A000000UL  // arg = 0 or 1
 #define CMD_SAFE_STATE          0x0B000000UL  // no arg
 #define CMD_INIT_MCP            0x0C000000UL  // init SPI/MCP (EZGo power appeared)
+#define CMD_ADC_GP28            0x0D000000UL  // measure GP28 with ADC (result in v_gp28_mV / v_gp28_done)
+#define CMD_MANUAL_HOLD         0x0E000000UL  // arg = 1 hold manual wiper values, 0 release
+#define CMD_READ_WIPERS         0x0F000000UL  // read both wipers back from the MCP4251
 #define CMD_TYPE_MASK           0xFF000000UL
 #define CMD_ARG_MASK            0x00FFFFFFUL
 
@@ -54,6 +58,9 @@
 #define DBG_STATE_FAULT         0xDB000021UL
 #define DBG_STATE_RECOVER       0xDB000022UL
 #define DBG_SETTLE_DONE         0xDB000030UL
+#define DBG_START_SEQ           0xDB000040UL  // key-first start sequence begun
+#define DBG_START_TIMEOUT       0xDB000041UL  // no 5V after key-on, aborted
+#define DBG_START_GIVEUP        0xDB000042UL  // max start attempts reached
 #define DBG_TYPE_MASK           0xFF000000UL
 
 inline void dbg(uint32_t code) {
@@ -78,6 +85,12 @@ volatile int    v_brakeWiper    = TOPVALUE;
 volatile int    v_steerValue    = 0;
 volatile int    v_pwmValue      = 0;
 volatile uint8_t v_state        = 0; // 0=idle, 1=active, 2=fault
+volatile uint16_t v_gp28_mV     = 0; // last ADC reading of GP28 (optocoupler collector node)
+volatile bool   v_gp28_done     = false;
+volatile bool   v_manualHold    = false; // CLI t/b wiper values are held (RS485 ramp/brake writes suppressed)
+volatile int    v_rbW0          = -1;    // MCP readback, wiper 0 (throttle)
+volatile int    v_rbW1          = -1;    // MCP readback, wiper 1 (brake)
+volatile bool   v_rb_done       = false;
 
 // =============================================================
 // Objects (each only used on one core)
@@ -97,7 +110,7 @@ void allSSROff() {
     digitalWrite(PIN_SSR_KEY,      SSR_OFF);
     digitalWrite(PIN_SSR_FORWARD,  SSR_OFF);
     digitalWrite(PIN_SSR_BACK,     SSR_OFF);
-    digitalWrite(PIN_SSR_THROTTLE, SSR_OFF);
+    digitalWrite(PIN_SSR_THROTTLE, THR_IDLE_LEVEL);
     digitalWrite(PIN_SSR_EMBRAKE,  SSR_OFF);
 }
 
@@ -116,17 +129,17 @@ void setDirection(int dir) {
 
 void setBrakeMode(int value) {
     if (value == 0) {
-        digitalWrite(PIN_SSR_THROTTLE, SSR_OFF);
+        digitalWrite(PIN_SSR_THROTTLE, THR_IDLE_LEVEL);
         digitalWrite(PIN_SSR_EMBRAKE,  SSR_OFF);
-        if (v_ezgoPresent) {
+        if (v_ezgoPresent && !v_manualHold) {
             digipot.setWiper(BRAKE_CHANNEL, TOPVALUE);
             v_brakeWiper = TOPVALUE;
         }
         v_driveMode = 0;
     } else if (value < 0) {
-        digitalWrite(PIN_SSR_THROTTLE, SSR_OFF);
+        digitalWrite(PIN_SSR_THROTTLE, THR_IDLE_LEVEL);
         digitalWrite(PIN_SSR_EMBRAKE,  SSR_OFF);
-        if (v_ezgoPresent) {
+        if (v_ezgoPresent && !v_manualHold) {
             digipot.setWiper(BRAKE_CHANNEL, BRAKE_ACTIVE_VALUE);
             v_brakeWiper = BRAKE_ACTIVE_VALUE;
         }
@@ -135,17 +148,20 @@ void setBrakeMode(int value) {
         if (!v_ezgoPresent) return;
         bool dirSet = digitalRead(PIN_SSR_FORWARD) || digitalRead(PIN_SSR_BACK);
         if (!dirSet) return;
-        digipot.setWiper(BRAKE_CHANNEL, TOPVALUE);
-        v_brakeWiper = TOPVALUE;
+        if (!v_manualHold) {
+            digipot.setWiper(BRAKE_CHANNEL, TOPVALUE);
+            v_brakeWiper = TOPVALUE;
+        }
         digitalWrite(PIN_SSR_EMBRAKE,  SSR_ON);
-        digitalWrite(PIN_SSR_THROTTLE, SSR_ON);
+        digitalWrite(PIN_SSR_THROTTLE, THR_DRIVE_LEVEL);
         v_driveMode = 1;
     }
 }
 
 void setThrottleWiper(int value) {
-    if (!v_ezgoPresent) return;
-    int wiper = map(constrain(value, 0, 255), 0, 255, TOPVALUE, 10);
+    if (!v_ezgoPresent || v_manualHold) return;
+    int wiper = map(constrain(value, 0, 255), 0, 255, TOPVALUE, THROTTLE_FULL_VALUE);
+    if (wiper == v_throttleWiper) return;   // only write on change (a write is ~0.4 ms of bit-bang)
     digipot.setWiper(THROTTLE_CHANNEL, wiper);
     v_throttleWiper = wiper;
 }
@@ -154,19 +170,20 @@ void setSteering(int value) {
     v_steerFault = !digitalRead(PIN_STEER_FAULT);
     if (abs(value) <= STEER_DEADBAND) {
         analogWrite(PIN_STEER_PWM, 0);
-        digitalWrite(PIN_STEER_EN, LOW);
+        digitalWrite(PIN_STEER_EN, STEER_EN_OFF);
         v_steerValue = 0;
         return;
     }
     bool fwd = (value > 0);
     int  spd = constrain(abs(value) - STEER_DEADBAND, 0, 255);
     digitalWrite(PIN_STEER_DIR, fwd ? HIGH : LOW);
-    digitalWrite(PIN_STEER_EN,  HIGH);
+    digitalWrite(PIN_STEER_EN,  STEER_EN_ON);
     analogWrite(PIN_STEER_PWM,  spd);
     v_steerValue = value;
 }
 
 void safeStateCore0() {
+    v_manualHold = false;   // safe state always overrides manual wiper values
     if (v_ezgoPresent) {
         digipot.setWiper(THROTTLE_CHANNEL, TOPVALUE);
         digipot.setWiper(BRAKE_CHANNEL,    BRAKE_ACTIVE_VALUE);
@@ -176,6 +193,7 @@ void safeStateCore0() {
     setBrakeMode(-1);
     setDirection(0);
     setSteering(0);
+    digitalWrite(PIN_SSR_KEY, SSR_OFF);   // prolonged RS485 loss: switch the EZGo off
     v_timedOut = true;
     v_state = 2;
 }
@@ -199,15 +217,36 @@ volatile McpInitState mcpInitState  = MCP_IDLE;
 static uint32_t     mcpInitTimer  = 0;
 static uint8_t      mcpRetries    = 0;
 #define MCP_MAX_RETRIES     3
-#define MCP_SETTLE_MS       100   // wait for ADUM241D VCC2 to stabilise
-#define MCP_KEY_SETTLE_MS   80    // wait after SPI init before KEY SSR
+// The MCP4251 is powered by the Danaher 5V, so its wipers sit at mid-scale (~2.5 V on
+// throttle AND brake) from the moment the Danaher wakes until we write them. Keep the
+// settle short to minimise that window (was 100 ms; the probe retries if the supply
+// was not yet stable).
+#define MCP_SETTLE_MS       15    // wait after 5V appears
+#define MCP_KEY_SETTLE_MS   100   // wait after wipers are set (original: delay(100))
+#define START_RETRY_MS      2000  // retry an init that failed, while 5V is present
+
+// Key logic (loop): valid RS485 data -> KEY SSR on (+ start direction), kept on
+// until the RS485 timeout. It never depends on the EZGo 5V (which only exists
+// once the key is on, and may be absent if the EZGo main power is off).
+// 5V detect (GP28) only (re)initialises the digipot, via triggerMcpInit().
+
+// Init failed: stay as is (key stays on), retry later while 5V is present
+static void failStartup() {
+    v_ezgoPresent = false;
+    mcpInitState  = MCP_FAILED;
+}
 
 void triggerMcpInit() {
     mcpInitState = MCP_WAIT_SETTLE;
     mcpInitTimer = millis();
     mcpRetries   = 0;
     digipot.invalidate();  // re-asserts pin control, clears ready flag
-    allSSROff();
+    // Do NOT open the KEY SSR here: the key is what powers the Danaher, and
+    // the Danaher is where our 5V comes from. Opening it kills the supply.
+    digitalWrite(PIN_SSR_FORWARD,  SSR_OFF);
+    digitalWrite(PIN_SSR_BACK,     SSR_OFF);
+    digitalWrite(PIN_SSR_THROTTLE, THR_IDLE_LEVEL);
+    digitalWrite(PIN_SSR_EMBRAKE,  SSR_OFF);
     dbg(DBG_MCP_START);
 }
 
@@ -223,7 +262,7 @@ bool tickMcpInit() {
         case MCP_WAIT_SETTLE:
             // Wait for ADUM241D VCC2 to stabilise before any bus activity
             if (now - mcpInitTimer >= MCP_SETTLE_MS) {
-                mcpInitState = MCP_SPI_BEGIN;
+                mcpInitState = MCP_WRITE_VERIFY;   // straight to the probe (it writes idle)
                 dbg(DBG_MCP_SPI_OK);
             }
             break;
@@ -237,7 +276,7 @@ bool tickMcpInit() {
 
         case MCP_WRITE_VERIFY: {
             // Bit-bang probe — cannot hang, fully timeout-safe
-            bool ok = digipot.probe();
+            bool ok = digipot.probe(TOPVALUE, TOPVALUE);   // writes idle on both wipers + verifies
             if (ok) {
                 dbg(DBG_MCP_WIPER0_OK);
                 digipot.setReady(); // bit-bang confirmed — mark ready, stay in bit-bang mode
@@ -247,8 +286,7 @@ bool tickMcpInit() {
                 mcpRetries++;
                 if (mcpRetries >= MCP_MAX_RETRIES) {
                     dbg(DBG_MCP_TIMEOUT);
-                    mcpInitState  = MCP_FAILED;
-                    v_ezgoPresent = false;
+                    failStartup();
                 } else {
                     // Retry after settle
                     mcpInitTimer = millis();
@@ -269,22 +307,23 @@ bool tickMcpInit() {
                 mcpInitState = MCP_WAIT_KEY;
             } else {
                 dbg(DBG_MCP_WIPER1_FAIL);
-                mcpInitState  = MCP_FAILED;
-                v_ezgoPresent = false;
+                failStartup();
             }
             break;
         }
 
         case MCP_WAIT_KEY:
+            // Final 100 ms wait (original: delay(100)). The key is NOT touched here:
+            // it is owned by the RS485 link logic.
             if (now - mcpInitTimer >= MCP_KEY_SETTLE_MS) {
-                digitalWrite(PIN_SSR_KEY, SSR_ON);
                 dbg(DBG_SETTLE_DONE);
                 mcpInitState = MCP_SET_DIRECTION;
             }
             break;
 
         case MCP_SET_DIRECTION:
-            setDirection(1);
+            // Restore the start direction (a re-init clears the direction SSRs)
+            if (digitalRead(PIN_SSR_KEY) == SSR_ON) setDirection(1);
             v_ezgoPresent = true;
             mcpInitState  = MCP_DONE;
             break;
@@ -294,23 +333,54 @@ bool tickMcpInit() {
 
 // triggerMcpInit() replaces old initMCP()
 
+// Measure GP28 (ADC input 2) in millivolts. Runs on Core 0 so the digital
+// edge detection on the same pin cannot see the pad while it is in ADC mode.
+// The internal pull-up is kept ON during the measurement, so with the
+// optocoupler off the node reads ~3.3V; with it on, close to 0V.
+static uint16_t measureGp28mV() {
+    adc_init();
+    adc_gpio_init(PIN_PWR_DETECT);        // ADC function, disables digital input + pulls
+    gpio_pull_up(PIN_PWR_DETECT);         // restore the pull-up for the measurement
+    adc_select_input(PIN_PWR_DETECT - 26); // GP26..29 = ADC0..3
+    delayMicroseconds(50);                // let the node settle
+    (void)adc_read();                     // dummy read (high source impedance)
+    uint32_t sum = 0;
+    for (int i = 0; i < 16; i++) sum += adc_read();
+    pinMode(PIN_PWR_DETECT, INPUT_PULLUP);   // back to digital detect
+    return (uint16_t)((sum / 16) * 3300UL / 4095UL);
+}
+
 // Process one command from the FIFO
 void processCommand(uint32_t cmd) {
     uint32_t type = cmd & CMD_TYPE_MASK;
     int32_t  arg  = (int32_t)(cmd & CMD_ARG_MASK);
 
     switch (type) {
+        case CMD_ADC_GP28:
+            v_gp28_mV   = measureGp28mV();
+            v_gp28_done = true;
+            break;
         case CMD_SET_THROTTLE_WIPER:
             if (v_ezgoPresent) {
-                digipot.setWiper(THROTTLE_CHANNEL, (uint8_t)arg);
-                v_throttleWiper = (uint8_t)arg;
+                v_manualHold = true;      // keep the manual value until 'm 0' or safe state
+                digipot.setWiper(THROTTLE_CHANNEL, (uint16_t)arg);
+                v_throttleWiper = (int)arg;
             }
             break;
         case CMD_SET_BRAKE_WIPER:
             if (v_ezgoPresent) {
-                digipot.setWiper(BRAKE_CHANNEL, (uint8_t)arg);
-                v_brakeWiper = (uint8_t)arg;
+                v_manualHold = true;
+                digipot.setWiper(BRAKE_CHANNEL, (uint16_t)arg);
+                v_brakeWiper = (int)arg;
             }
+            break;
+        case CMD_MANUAL_HOLD:
+            v_manualHold = (arg != 0);
+            break;
+        case CMD_READ_WIPERS:
+            v_rbW0 = digipot.ready() ? (int)digipot.readWiper(THROTTLE_CHANNEL) : -1;
+            v_rbW1 = digipot.ready() ? (int)digipot.readWiper(BRAKE_CHANNEL)    : -1;
+            v_rb_done = true;
             break;
         case CMD_SET_DIRECTION:
             if (arg == 0xFF) setDirection(-1);
@@ -331,7 +401,7 @@ void processCommand(uint32_t cmd) {
             digitalWrite(PIN_STEER_DIR, arg ? HIGH : LOW);
             break;
         case CMD_SET_STEER_EN:
-            digitalWrite(PIN_STEER_EN, arg ? HIGH : LOW);
+            digitalWrite(PIN_STEER_EN, arg ? STEER_EN_ON : STEER_EN_OFF);  // arg 1 = enabled
             break;
         case CMD_SSR_KEY:
             digitalWrite(PIN_SSR_KEY, arg ? SSR_ON : SSR_OFF);
@@ -397,7 +467,7 @@ void setup() {
     digitalWrite(PIN_SSR_KEY,      SSR_OFF);
     digitalWrite(PIN_SSR_FORWARD,  SSR_OFF);
     digitalWrite(PIN_SSR_BACK,     SSR_OFF);
-    digitalWrite(PIN_SSR_THROTTLE, SSR_OFF);
+    digitalWrite(PIN_SSR_THROTTLE, THR_IDLE_LEVEL);
     digitalWrite(PIN_SSR_EMBRAKE,  SSR_OFF);
     pinMode(PIN_SSR_KEY,      OUTPUT);
     pinMode(PIN_SSR_FORWARD,  OUTPUT);
@@ -417,7 +487,7 @@ void setup() {
     pinMode(PIN_STEER_DIR, OUTPUT);
     digitalWrite(PIN_STEER_DIR, LOW);
     pinMode(PIN_STEER_EN, OUTPUT);
-    digitalWrite(PIN_STEER_EN, LOW);
+    digitalWrite(PIN_STEER_EN, STEER_EN_OFF);
 
     // Inputs
     pinMode(PIN_SWITCH_IN,   INPUT_PULLUP);
@@ -460,15 +530,46 @@ void loop() {
 
         // EZGo hot-plug detection
         bool ezgoNow = (digitalRead(PIN_PWR_DETECT) == LOW);
-        if (ezgoNow && !v_ezgoPresent && mcpInitState == MCP_IDLE) {
-            dbg(DBG_EZGO_DETECTED);
-            triggerMcpInit();
-        } else if (!ezgoNow && v_ezgoPresent) {
+
+        // After a failed init, retry every 2 s while the 5V is still present
+        static uint32_t failSince = 0;
+        static bool     wasFailed = false;
+        bool failedNow = (mcpInitState == MCP_FAILED);
+        if (failedNow && !wasFailed) failSince = now;
+        wasFailed = failedNow;
+        // Cool-down after a failure, then allow a new attempt (hot-plug or key-first)
+        if (failedNow && now - failSince >= START_RETRY_MS) mcpInitState = MCP_IDLE;
+
+        // The key is owned by the RS485 link: ON while the link is good,
+        // OFF only after the ~500 ms RS485 timeout (safeStateCore0).
+        // The 5V detect only decides when the digipot must be (re)initialised.
+        bool keyOn = (digitalRead(PIN_SSR_KEY) == SSR_ON);
+
+        if (!ezgoNow && v_ezgoPresent) {
+            // 5V dropped: digipot is no longer powered. Mark it uninitialised,
+            // but do NOT touch key / direction / throttle SSRs.
             dbg(DBG_EZGO_LOST);
             v_ezgoPresent = false;
             mcpInitState  = MCP_IDLE;
             digipot.invalidate();
-            allSSROff();
+        } else if (!ezgoNow && mcpInitState != MCP_IDLE && mcpInitState != MCP_FAILED) {
+            // 5V dropped in the middle of an init: abort, re-arm on the next 5V
+            dbg(DBG_EZGO_LOST);
+            mcpInitState = MCP_IDLE;
+            digipot.invalidate();
+        } else if (ezgoNow && !v_ezgoPresent && mcpInitState == MCP_IDLE) {
+            // 5V (re)appeared and digipot not initialised: initialise it
+            dbg(DBG_EZGO_DETECTED);
+            triggerMcpInit();
+        }
+
+        // Valid RS485 data -> KEY SSR on, together with the start direction
+        // (same moment as the original's RELAY_ON + reverseRelay(1)).
+        if (v_rs485Link && !rs485.isTimedOut() && !keyOn) {
+            digitalWrite(PIN_SSR_BACK,    SSR_OFF);
+            digitalWrite(PIN_SSR_KEY,     SSR_ON);
+            digitalWrite(PIN_SSR_FORWARD, SSR_ON);
+            dbg(DBG_START_SEQ);
         }
 
         // Ramp throttle PWM
@@ -536,8 +637,8 @@ void printHelp() {
     Serial.println(F("\n=== ezgoBridge CLI ==="));
     Serial.println(F("  ?          help"));
     Serial.println(F("  s          status"));
-    Serial.println(F("  t <0-127>  throttle wiper"));
-    Serial.println(F("  b <0-127>  brake wiper"));
+    Serial.print(F("  t <0-")); Serial.print(MCP_WIPER_MAX); Serial.println(F(">  throttle wiper (holds)"));
+    Serial.print(F("  b <0-")); Serial.print(MCP_WIPER_MAX); Serial.println(F(">  brake wiper (holds)"));
     Serial.println(F("  f          forward SSR"));
     Serial.println(F("  r          reverse SSR"));
     Serial.println(F("  n          neutral"));
@@ -551,6 +652,9 @@ void printHelp() {
     Serial.println(F("  T          self-test"));
     Serial.println(F("  M          RS485 monitor"));
     Serial.println(F("  v          GP28 voltage detect status"));
+    Serial.println(F("  w          read both wipers back from the MCP4251"));
+    Serial.println(F("  m <0|1>    hold manual t/b values (t/b set hold), m 0 = release"));
+    Serial.println(F("  g [ms]     status log on/off (default 100 ms), g 0 = off"));
     Serial.println(F("  R          safe state"));
     Serial.println(F("====================="));
 }
@@ -613,10 +717,11 @@ void selfTest1() {
     if (v_ezgoPresent) {
         Serial.println(F("MCP sweep..."));
         oled.message("Self-test", "MCP4251", "Sweep", "");
-        for (int w = 0; w <= 127; w += 8) {
+        for (int w = 0; w <= MCP_WIPER_MAX; w += 8 * WIPER_SCALE) {
             rp2040.fifo.push(CMD_SET_THROTTLE_WIPER | w); delay(20);
         }
         rp2040.fifo.push(CMD_SET_THROTTLE_WIPER | TOPVALUE);
+        rp2040.fifo.push(CMD_MANUAL_HOLD | 0);   // release the hold the sweep set
     } else {
         Serial.println(F("MCP skipped — no EZGo power"));
     }
@@ -634,6 +739,28 @@ void selfTest1() {
     Serial.println(F("--- Self-test done ---"));
     oled.message("Self-test", "DONE", "", "");
     delay(500);
+}
+
+// Periodic status log (Core 1). 0 = off, otherwise interval in ms.
+static uint32_t logIntervalMs = 0;
+
+void printLogLine() {
+    Serial.print(F("[LOG "));        Serial.print(millis());
+    Serial.print(F("] link="));      Serial.print(v_rs485Link ? 1 : 0);
+    Serial.print(F(" to="));         Serial.print(v_timedOut ? 1 : 0);
+    Serial.print(F(" GP28="));       Serial.print(digitalRead(PIN_PWR_DETECT));
+    Serial.print(F(" 5V="));         Serial.print(v_ezgoPresent ? 1 : 0);
+    Serial.print(F(" init="));       Serial.print((int)mcpInitState);
+    Serial.print(F(" | KEY="));      Serial.print(digitalRead(PIN_SSR_KEY)      == SSR_ON ? 1 : 0);
+    Serial.print(F(" FWD="));        Serial.print(digitalRead(PIN_SSR_FORWARD)  == SSR_ON ? 1 : 0);
+    Serial.print(F(" REV="));        Serial.print(digitalRead(PIN_SSR_BACK)     == SSR_ON ? 1 : 0);
+    Serial.print(F(" THR="));        Serial.print(digitalRead(PIN_SSR_THROTTLE) == SSR_ON ? 1 : 0);   // 1 = P19 contact closed
+    Serial.print(F(" EMB="));        Serial.print(digitalRead(PIN_SSR_EMBRAKE)  == SSR_ON ? 1 : 0);
+    Serial.print(F(" | TH="));       Serial.print((int)v_throttleWiper);
+    Serial.print(F(" BR="));         Serial.print((int)v_brakeWiper);
+    Serial.print(F(" pwm="));        Serial.print((int)v_pwmValue);
+    Serial.print(F(" mode="));       Serial.print((int)v_driveMode);
+    Serial.print(F(" hold="));       Serial.println(v_manualHold ? 1 : 0);
 }
 
 void processCLI() {
@@ -664,11 +791,11 @@ void processCLI() {
                 case '?': printHelp(); break;
                 case 's': printStatus(); break;
                 case 't':
-                    rp2040.fifo.push(CMD_SET_THROTTLE_WIPER | constrain(arg, 0, 127));
+                    rp2040.fifo.push(CMD_SET_THROTTLE_WIPER | constrain(arg, 0, MCP_WIPER_MAX));
                     Serial.print(F("TH wiper -> ")); Serial.println(arg);
                     break;
                 case 'b':
-                    rp2040.fifo.push(CMD_SET_BRAKE_WIPER | constrain(arg, 0, 127));
+                    rp2040.fifo.push(CMD_SET_BRAKE_WIPER | constrain(arg, 0, MCP_WIPER_MAX));
                     Serial.print(F("BR wiper -> ")); Serial.println(arg);
                     break;
                 case 'f':
@@ -724,6 +851,24 @@ void processCLI() {
                     break;
                 case 'v': {
                     // Raw GP28 voltage detection check
+                    // Analog level (measured on Core 0, pull-up active)
+                    v_gp28_done = false;
+                    rp2040.fifo.push(CMD_ADC_GP28);
+                    uint32_t t0 = millis();
+                    while (!v_gp28_done && millis() - t0 < 100) delay(1);
+                    if (v_gp28_done) {
+                        uint16_t mv = v_gp28_mV;
+                        Serial.print(F("GP28 analog: "));
+                        Serial.print(mv);
+                        Serial.print(F(" mV  ["));
+                        const int bars = 33;                 // 100 mV per char
+                        int n = constrain(mv / 100, 0, bars);
+                        for (int i = 0; i < bars; i++) Serial.print(i < n ? '#' : '.');
+                        Serial.println(F("]  0V..3.3V"));
+                        Serial.println(F("  ~3300 = optocoupler OFF (pull-up only), <~800 = optocoupler ON, in between = weak LED current"));
+                    } else {
+                        Serial.println(F("GP28 analog: no reply from Core 0"));
+                    }
                     int raw = digitalRead(PIN_PWR_DETECT);
                     Serial.print(F("GP28 raw: "));
                     Serial.print(raw);
@@ -738,6 +883,36 @@ void processCLI() {
                     Serial.print(F("  0=IDLE 1=SETTLE 2=SPI 3=VERIFY 4=WIPERS 5=KEY 6=DIR 7=DONE 8=FAIL"));
                     break;
                 }
+                case 'w': {
+                    // Read both wipers back from the MCP4251 over SPI (MISO)
+                    v_rb_done = false;
+                    rp2040.fifo.push(CMD_READ_WIPERS);
+                    uint32_t t0 = millis();
+                    while (!v_rb_done && millis() - t0 < 100) delay(1);
+                    if (!v_rb_done) { Serial.println(F("wiper readback: no reply from Core 0")); break; }
+                    Serial.print(F("MCP readback: throttle(W0)="));
+                    if (v_rbW0 < 0) Serial.print(F("n/a")); else Serial.print((int)v_rbW0);
+                    Serial.print(F("  brake(W1)="));
+                    if (v_rbW1 < 0) Serial.print(F("n/a")); else Serial.print((int)v_rbW1);
+                    Serial.print(F("   | commanded TH="));  Serial.print((int)v_throttleWiper);
+                    Serial.print(F(" BR="));                 Serial.print((int)v_brakeWiper);
+                    Serial.print(F("   hold="));             Serial.println(v_manualHold ? 1 : 0);
+                    Serial.print(F("  (0.."));  Serial.print(MCP_WIPER_MAX);
+                    Serial.println(F("; expected wiper V = Vref x (1 - code/MAX): 236 = ~0.4 V idle, 20 = ~4.6 V full)"));
+                    break;
+                }
+                case 'm':
+                    // m 1 = hold manual t/b values, m 0 = release (RS485 control resumes)
+                    rp2040.fifo.push(CMD_MANUAL_HOLD | (arg ? 1 : 0));
+                    Serial.println(arg ? F("manual hold ON") : F("manual hold OFF"));
+                    break;
+                case 'g':
+                    // g = toggle at 100 ms, g <ms> = interval (20..5000), g 0 = off
+                    if (buf.length() > 2) logIntervalMs = (arg <= 0) ? 0 : constrain(arg, 20, 5000);
+                    else                  logIntervalMs = logIntervalMs ? 0 : 100;
+                    if (logIntervalMs) { Serial.print(F("log ON, every ")); Serial.print(logIntervalMs); Serial.println(F(" ms")); }
+                    else               { Serial.println(F("log OFF")); }
+                    break;
                 case 'R':
                     rp2040.fifo.push(CMD_SAFE_STATE);
                     Serial.println(F("Safe state sent"));
@@ -781,7 +956,9 @@ void setup1() {
 
 // Print debug message from Core 0
 void printDebug(uint32_t code) {
-    Serial.print(F("[C0] "));
+    Serial.print('[');
+    Serial.print(millis());
+    Serial.print(F(" C0] "));
     switch (code) {
         case DBG_MCP_START:        Serial.println(F("MCP init start")); break;
         case DBG_MCP_SPI_OK:       Serial.println(F("MCP SPI begin — trying transfer...")); break;
@@ -797,6 +974,7 @@ void printDebug(uint32_t code) {
         case DBG_STATE_FAULT:      Serial.println(F("State -> FAULT (timeout)")); break;
         case DBG_STATE_RECOVER:    Serial.println(F("State -> RECOVER")); break;
         case DBG_SETTLE_DONE:      Serial.println(F("KEY SSR on, direction set")); break;
+        case DBG_START_SEQ:        Serial.println(F("RS485 data valid -> KEY SSR + start direction ON")); break;
         default:
             Serial.print(F("Unknown debug code: 0x"));
             Serial.println(code, HEX);
@@ -841,6 +1019,13 @@ void loop1() {
 
     processCLI();
 
+    // Periodic status log
+    static uint32_t lastLog = 0;
+    if (logIntervalMs && now - lastLog >= logIntervalMs) {
+        lastLog = now;
+        printLogLine();
+    }
+
     // OLED update at 5Hz — fast enough for status, slow enough not to block
     if (now - oledTime >= 200) {
         oledTime = now;
@@ -856,7 +1041,7 @@ void loop1() {
             (int)v_pwmValue,
             digitalRead(PIN_SSR_FORWARD) == SSR_ON,
             digitalRead(PIN_SSR_BACK)    == SSR_ON,
-            digitalRead(PIN_SSR_THROTTLE) == SSR_ON
+            digitalRead(PIN_SSR_THROTTLE) == THR_DRIVE_LEVEL   // "drive" indicator (not the raw contact state)
         );
     }
 }

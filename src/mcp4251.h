@@ -28,15 +28,26 @@ public:
 
     // Probe: write value, read back, verify match
     // Fully bit-bang — cannot hang
-    bool probe() {
-        _bbWrite(MCP4251_WIPER0_ADDR | MCP4251_CMD_WRITE, 64);
+    // Logical value (original-code meaning) <-> physical wiper register value.
+    // With MCP_OUTPUT_INVERT the register holds N - logical (see config.h).
+    static uint16_t _phys(uint16_t logical) {
+        if (logical > MCP_WIPER_MAX) logical = MCP_WIPER_MAX;
+        return MCP_OUTPUT_INVERT ? (uint16_t)(MCP_WIPER_MAX - logical) : logical;
+    }
+
+    // The probe writes the real idle values (v0 = throttle, v1 = brake, logical) so the
+    // wipers go straight to idle instead of passing through a test value.
+    bool probe(uint16_t v0, uint16_t v1) {
+        v0 = _phys(v0);
+        v1 = _phys(v1);
+        _bbWrite(MCP4251_WIPER0_ADDR | MCP4251_CMD_WRITE | ((v0 >> 8) & 0x03), v0 & 0xFF);
         delayMicroseconds(50);
         uint16_t rb = _bbRead(MCP4251_WIPER0_ADDR | MCP4251_CMD_READ);
-        if ((rb & 0x7F) != 64) return false;
-        _bbWrite(MCP4251_WIPER1_ADDR | MCP4251_CMD_WRITE, 64);
+        if ((rb & 0x1FF) != v0) return false;
+        _bbWrite(MCP4251_WIPER1_ADDR | MCP4251_CMD_WRITE | ((v1 >> 8) & 0x03), v1 & 0xFF);
         delayMicroseconds(50);
         rb = _bbRead(MCP4251_WIPER1_ADDR | MCP4251_CMD_READ);
-        return ((rb & 0x7F) == 64);
+        return ((rb & 0x1FF) == v1);
     }
 
     // Mark as ready after successful probe
@@ -44,12 +55,15 @@ public:
 
     bool ready() { return _ready; }
 
-    bool setWiper(uint8_t channel, uint8_t value) {
+    // value: 0..MCP_WIPER_MAX (128 for 7-bit MCP4251, 256 for 8-bit MCP4261).
+    // 16-bit frame: [addr:4][cmd:2][data bits 9..8] [data bits 7..0]
+    bool setWiper(uint8_t channel, uint16_t value) {
         if (!_ready) return false;
-        value = constrain(value, 0, 127);
+        if (value > MCP_WIPER_MAX) value = MCP_WIPER_MAX;
+        uint16_t reg = _phys(value);            // logical -> physical register value
         uint8_t addr = (channel == 0) ? MCP4251_WIPER0_ADDR
                                       : MCP4251_WIPER1_ADDR;
-        _bbWrite(addr | MCP4251_CMD_WRITE, value);
+        _bbWrite(addr | MCP4251_CMD_WRITE | ((reg >> 8) & 0x03), reg & 0xFF);
         if (channel == 0) _wiper0 = value;
         else              _wiper1 = value;
         return true;
@@ -59,10 +73,10 @@ public:
         if (!_ready) return 0xFFFF;
         uint8_t addr = (channel == 0) ? MCP4251_WIPER0_ADDR
                                       : MCP4251_WIPER1_ADDR;
-        return _bbRead(addr | MCP4251_CMD_READ);
+        return _phys(_bbRead(addr | MCP4251_CMD_READ) & 0x1FF);   // physical -> logical
     }
 
-    uint8_t getWiper(uint8_t channel) {
+    uint16_t getWiper(uint8_t channel) {
         return (channel == 0) ? _wiper0 : _wiper1;
     }
 
@@ -74,8 +88,8 @@ public:
 private:
     uint8_t  _cs;
     bool     _ready  = false;
-    uint8_t  _wiper0 = 0;
-    uint8_t  _wiper1 = 0;
+    uint16_t _wiper0 = 0;
+    uint16_t _wiper1 = 0;
 
     uint8_t _bbByte(uint8_t out) {
         uint8_t in = 0;
